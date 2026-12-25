@@ -103,6 +103,15 @@ tech-ahir assesment/
 
 ## Setup & Running Locally
 
+### Quick Start (Windows One-Click)
+
+```powershell
+# After creating backend/.env from backend/.env.example:
+.\start.ps1
+```
+
+Or run manually in two terminals:
+
 ### 1. Backend (FastAPI + Hybrid RAG)
 
 ```powershell
