@@ -127,6 +127,7 @@ def chat(req: ChatRequest):
         req.question,
         include_outdated_audit=req.include_outdated_audit,
         skip_cache=req.skip_cache,
+        conversation_history=req.conversation_history,
     )
 
 

@@ -13,7 +13,10 @@ def test_detects_all_three_outdated_pairs_without_hardcoding():
     articles = load_articles(articles_dir)
     assert len(articles) == 40
 
-    embedder = HybridEmbedder(model_name=settings.embedding_model)
+    embedder = HybridEmbedder(
+        model_name=settings.local_fallback_embedding_model,
+        embedding_provider="local",
+    )
     vecs = embedder.encode_documents([a.contextual_text for a in articles])
     pairs = detect_supersessions(articles, vecs)
     mapping = {p["outdated_id"]: p["superseded_by"] for p in pairs}

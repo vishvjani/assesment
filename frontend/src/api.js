@@ -20,10 +20,10 @@ async function request(path, options = {}) {
 
 export const api = {
   health: () => request("/health"),
-  chat: (question, include_outdated_audit = false) =>
+  chat: (question, include_outdated_audit = false, conversation_history = []) =>
     request("/chat", {
       method: "POST",
-      body: JSON.stringify({ question, include_outdated_audit }),
+      body: JSON.stringify({ question, include_outdated_audit, conversation_history }),
     }),
   listArticles: () => request("/articles"),
   getArticle: (id) => request(`/articles/${encodeURIComponent(id)}`),

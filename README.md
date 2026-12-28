@@ -171,15 +171,23 @@ Open `http://localhost:5173`. The Vite dev server proxies `/api/*` to FastAPI on
 
 | Check | Result |
 |---|---|
-| **Backend unit & guardrail tests** (`pytest -v`) | **30 / 30 passed** |
-| **Adversarial Red-Team Suite** (`POST /api/security/redteam`) | **11 / 11 blocked** (`0.0–0.2 ms`, 0 LLM tokens) |
+| **Backend unit & guardrail tests** (`pytest -v`) | **42 / 42 passed** (v1 + v2 multilingual/RRF/MMR/Unicode cache) |
+| **Adversarial Red-Team Suite** (`POST /api/security/redteam`) | **11 / 11 blocked** (`0.0–0.2 ms`, 0 LLM tokens) + Devanagari Hindi attacks |
 | **Hybrid Retrieval Recall@context** (all 51 answerable questions) | **51 / 51 (100.0%)** |
+| **Multilingual v2 Benchmark** (HI / Hinglish / GU / Roundabout / Multi-turn) | **MRR = 1.00 · Hit@All = 7/7 (100.0%) · 0 outdated leaks** |
 | **Outdated-article leaks** (`A02`, `A09`, `A29`) | **0 / 60** |
-| **Live Vector DB** (`hearth-fibre-kb`, `dotproduct`, 384-d + BM25 sparse) | **Pinecone Serverless LIVE** (40 articles: 37 active, 3 outdated) |
-| **Live LLM** (Groq `openai/gpt-oss-120b`) | **~650–900 ms/query** (`4 ms` cached FAQ hits) |
+| **Live Vector DB** (`hearth-fibre-kb-ml`, `dotproduct`, `1024-d` + BM25 sparse) | **Pinecone Serverless LIVE** (`multilingual-e5-large`, 37 active, 3 outdated) |
+| **Live LLM** (Groq `openai/gpt-oss-120b` + `openai/gpt-oss-20b` transform) | **~650–3,700 ms/query** (`4 ms` cached FAQ hits) |
 | **API key exposure audit** (git & repo scan) | **0 secrets committed** (`.env` gitignored) |
-| **React + Vite production build** | **Passed** (`dist/` built in 2.39s) |
+| **React + Vite production build** | **Passed** (`dist/` built in 2.48s) |
 | **60-Question Final Evaluation (`answers.csv`)** | **60 total · 51 answered (cited) · 9 not covered/blocked · 0 outdated** |
+
+## What's New in v2 (Multilingual Hybrid RAG)
+- **Modern Multilingual Embeddings:** Switched to **Pinecone Inference `multilingual-e5-large` (`1024-d`)** in a dedicated `hearth-fibre-kb-ml` index (`0 MB` local model download, 100+ languages incl. Hindi, Hinglish, Gujarati, Tamil, Telugu, English) with local `all-MiniLM-L6-v2` fallback.
+- **Smart-Gated Query Rewrite & Decomposition ([`query_transform.py`](backend/app/query_transform.py)):** Uses fast `openai/gpt-oss-20b` (separate Groq TPM bucket) *only* for non-English/Hinglish, compound, roundabout, or multi-turn follow-up queries — translating search sub-queries to English while mirroring the customer's exact response language/script!
+- **RRF + MMR Diversity Ranking ([`fusion.py`](backend/app/fusion.py)):** Fuses multi-query dense + BM25 sparse rankings via **Reciprocal Rank Fusion (`k=60`)**, then applies **Maximal Marginal Relevance (`lambda=0.72`)** with 1 guaranteed slot per sub-query top hit so multi-part questions never drop secondary topics.
+- **Unicode-Safe Cache & Multilingual Guardrails:** Fixed non-ASCII cache-key collisions using NFKC + `L/M/N` category preservation + SHA-256 ([`cache.py`](backend/app/cache.py)), and added Devanagari Hindi prompt-injection & forbidden-promise rules ([`guardrails.py`](backend/app/guardrails.py)).
+- **UI Transparency:** `ChatView.jsx` sends the last 4 turns for follow-up rewriting and renders a live **Query Understanding strip** (`lang`, `RRF+MMR`, `sub-queries`) + `rrf` / `mmr` citation scores.
 
 ## 60-Question Evaluation Output (`answers.csv`)
 

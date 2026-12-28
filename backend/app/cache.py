@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import time
+import unicodedata
 from collections import OrderedDict
 from threading import Lock
 from typing import Optional
@@ -10,13 +12,27 @@ from app.models import ChatResponse
 
 
 def normalize_cache_key(question: str, include_outdated: bool = False) -> str:
-    norm = re.sub(r"[^a-z0-9\s]", " ", question.lower())
-    norm = re.sub(r"\s+", " ", norm).strip()
-    return f"{int(include_outdated)}::{norm}"
+    """
+    Unicode-safe cache normalization.
+    Preserves Latin, Devanagari, Gujarati, Tamil, Telugu, Bengali, and other Indic
+    letters/marks/digits so non-English queries NEVER collide on an empty key.
+    """
+    text = unicodedata.normalize("NFKC", question or "").lower()
+    kept_chars = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        # Keep Letters (L*), Combining Marks / Indic matras (M*), Numbers (N*), and whitespace
+        if cat[0] in ("L", "M", "N"):
+            kept_chars.append(ch)
+        else:
+            kept_chars.append(" ")
+    norm = re.sub(r"\s+", " ", "".join(kept_chars)).strip()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+    return f"{int(include_outdated)}::{digest}"
 
 
 class ResponseCache:
-    """Thread-safe LRU + TTL response cache for low-latency, zero-cost repeat FAQs."""
+    """Thread-safe Unicode-aware LRU + TTL response cache."""
 
     def __init__(self, max_size: int = 512, ttl_seconds: int = 900) -> None:
         self.max_size = max_size
@@ -44,7 +60,6 @@ class ResponseCache:
             return resp.model_copy(update={"cache_hit": True, "latency_ms": 1.0})
 
     def set(self, question: str, response: ChatResponse, include_outdated: bool = False) -> None:
-        # Don't cache errors
         if response.status == "error":
             return
         key = normalize_cache_key(question, include_outdated)

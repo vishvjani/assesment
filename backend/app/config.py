@@ -32,31 +32,41 @@ class Settings(BaseSettings):
     ollama_model: str = "mistral-large-4"
     ollama_timeout_seconds: float = 15.0
 
-    # Fallback LLM: Groq (optional — set GROQ_ENABLED=true when using a valid key)
+    # Active LLM: Groq (fast flagship generator + lightweight transform model on separate TPM bucket)
     groq_api_key: str = ""
     groq_enabled_flag: bool = Field(default=True, alias="GROQ_ENABLED")
     groq_model: str = "openai/gpt-oss-120b"
-    groq_timeout_seconds: float = 12.0
+    groq_transform_model: str = "openai/gpt-oss-20b"
+    groq_timeout_seconds: float = 15.0
 
-    # Local Ollama backup (zero API cost, runs on localhost if cloud keys unavailable)
+    # Local Ollama backup (optional zero-API-cost fallback)
     local_ollama_base: str = "http://127.0.0.1:11434/api"
     local_ollama_model: str = "mistral:7b"
-    local_ollama_enabled: bool = True
+    local_ollama_enabled: bool = False
     local_ollama_timeout_seconds: float = 90.0
 
-    # Pinecone Hybrid Vector DB
+    # Pinecone Hybrid Vector DB (v2 uses clean 1024-d multilingual index)
     pinecone_api_key: str = ""
-    pinecone_index_name: str = "hearth-fibre-kb"
+    pinecone_index_name: str = "hearth-fibre-kb-ml"
     pinecone_cloud: str = "aws"
     pinecone_region: str = "us-east-1"
-    pinecone_namespace: str = "help-centre-v1"
+    pinecone_namespace: str = "help-centre-v2-ml"
 
-    # Embeddings & Reranker
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    # Embeddings: Pinecone Inference `multilingual-e5-large` (1024-d, 100+ languages, 0 MB local RAM)
+    # Fallback: local `sentence-transformers/all-MiniLM-L6-v2` (384-d) when offline/no Pinecone key
+    embedding_provider: str = "pinecone_inference"
+    embedding_model: str = "multilingual-e5-large"
+    local_fallback_embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+    # Hybrid retrieval + RRF + MMR tuning
     hybrid_alpha: float = Field(default=0.62, ge=0.0, le=1.0)
-    top_k_retrieve: int = 8
-    top_k_final: int = 5
+    rrf_k: int = Field(default=60, ge=1, le=200)
+    mmr_lambda: float = Field(default=0.72, ge=0.0, le=1.0)
+    enable_query_transform: bool = True
+    top_k_per_query: int = 8
+    top_k_retrieve: int = 10
+    top_k_final: int = 6
 
     # Data paths (relative to backend/ unless absolute)
     articles_dir: str = "../ml3-help-centre-answer-bot/articles"
@@ -71,7 +81,7 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 900
     cache_max_size: int = 512
     max_question_length: int = 1000
-    min_relevance_score: float = 0.18
+    min_relevance_score: float = 0.14
     log_level: str = "INFO"
 
     def resolve_path(self, raw: str) -> Path:

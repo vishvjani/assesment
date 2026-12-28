@@ -265,6 +265,116 @@ class HybridVectorStore:
     def list_articles(self) -> List[ArticleRecord]:
         return sorted(self._articles_by_id.values(), key=lambda a: a.article_id)
 
+    def get_doc_vectors(self) -> Dict[str, np.ndarray]:
+        """Return cached normalized document dense vectors for fast MMR diversity ranking."""
+        return {
+            rec["id"]: np.asarray(rec["values"], dtype=np.float32)
+            for rec in self._records
+            if rec.get("values")
+        }
+
+    def query_dense_vector(
+        self,
+        q_dense: List[float],
+        top_k: int = 8,
+        include_outdated: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Query Pinecone (or local fallback) using a precomputed dense vector."""
+        local_map = {r["id"]: r for r in self._records}
+        if self._pc_client is not None:
+            try:
+                metadata_filter = None if include_outdated else {"is_outdated": {"$ne": True}}
+                matches = self._pc_client.query(
+                    vector=q_dense,
+                    sparse_vector={},
+                    top_k=top_k,
+                    namespace=self.settings.pinecone_namespace,
+                    metadata_filter=metadata_filter,
+                )
+                hits: List[Dict[str, Any]] = []
+                for match in matches:
+                    mid = match["id"]
+                    meta = match.get("metadata") or {}
+                    hits.append(
+                        {
+                            "article_id": meta.get("article_id", mid),
+                            "title": meta.get("title", ""),
+                            "last_updated": meta.get("last_updated", ""),
+                            "content": meta.get("content", ""),
+                            "is_outdated": bool(meta.get("is_outdated", False)),
+                            "superseded_by": meta.get("superseded_by") or None,
+                            "cross_refs": meta.get("cross_refs", []) or [],
+                            "score": round(float(match.get("score", 0.0)), 4),
+                            "dense_score": round(float(match.get("score", 0.0)), 4),
+                            "sparse_score": 0.0,
+                        }
+                    )
+                return hits
+            except Exception as exc:
+                logger.warning("Pinecone dense query failed (%s); using local fallback.", exc)
+
+        q_arr = np.asarray(q_dense, dtype=np.float32)
+        results: List[Dict[str, Any]] = []
+        for rec in self._records:
+            meta = rec["metadata"]
+            if not include_outdated and meta.get("is_outdated", False):
+                continue
+            rvec = np.asarray(rec["values"], dtype=np.float32)
+            if rvec.shape != q_arr.shape:
+                continue
+            d_score = float(np.dot(q_arr, rvec))
+            results.append(
+                {
+                    "article_id": meta["article_id"],
+                    "title": meta["title"],
+                    "last_updated": meta["last_updated"],
+                    "content": meta["content"],
+                    "is_outdated": bool(meta.get("is_outdated", False)),
+                    "superseded_by": meta.get("superseded_by") or None,
+                    "cross_refs": meta.get("cross_refs", []) or [],
+                    "score": round(d_score, 4),
+                    "dense_score": round(d_score, 4),
+                    "sparse_score": 0.0,
+                }
+            )
+        results.sort(key=lambda r: r["score"], reverse=True)
+        return results[:top_k]
+
+    def query_sparse_bm25(
+        self,
+        query_text: str,
+        top_k: int = 8,
+        include_outdated: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Rank documents lexically using BM25 sparse vector dotproduct."""
+        q_sparse = self.embedder.sparse.encode_query(query_text)
+        if not q_sparse.get("indices"):
+            return []
+        results: List[Dict[str, Any]] = []
+        for rec in self._records:
+            meta = rec["metadata"]
+            if not include_outdated and meta.get("is_outdated", False):
+                continue
+            s_score = sparse_dot(q_sparse, rec["sparse_values"])
+            if s_score <= 0.0:
+                continue
+            results.append(
+                {
+                    "article_id": meta["article_id"],
+                    "title": meta["title"],
+                    "last_updated": meta["last_updated"],
+                    "content": meta["content"],
+                    "is_outdated": bool(meta.get("is_outdated", False)),
+                    "superseded_by": meta.get("superseded_by") or None,
+                    "cross_refs": meta.get("cross_refs", []) or [],
+                    "score": round(s_score, 4),
+                    "dense_score": 0.0,
+                    "sparse_score": round(s_score, 4),
+                }
+            )
+        results.sort(key=lambda r: r["sparse_score"], reverse=True)
+        return results[:top_k]
+
     def query(
         self,
         query_text: str,

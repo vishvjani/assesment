@@ -7,6 +7,7 @@ import zlib
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
+import httpx
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -23,7 +24,6 @@ DOMAIN_STOPWORDS = {
     "just", "only", "please", "tell", "give", "say", "want", "need",
 }
 
-# Preserve key telecom tokens verbatim (e.g. ipv6, gstin, los, wifi6, 300mbps, 1gbps, rs500)
 NORMALIZE_PATTERNS = [
     (re.compile(r"\bwi[\s-]?fi\s*6\b", re.I), "wifi6 wifi"),
     (re.compile(r"\bwi[\s-]?fi\s*5\b", re.I), "wifi5 wifi"),
@@ -38,7 +38,7 @@ NORMALIZE_PATTERNS = [
     (re.compile(r"\b1800[-\s]?200[-\s]?4141\b"), "18002004141 helpline"),
 ]
 
-# Lightweight domain query-expansion map (improves lexical BM25 recall without hardcoding article IDs)
+# Lightweight domain query-expansion map (improves lexical BM25 recall without hardcoding IDs)
 QUERY_SYNONYMS: List[Tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bmoney\s+back\b", re.I), "refund refunds"),
     (re.compile(r"\b(lawyer|attorney|police|court|subpoena|warrant)\b", re.I), "legal request privacy authority logs"),
@@ -62,14 +62,10 @@ def tokenize_for_bm25(text: str) -> List[str]:
     tokens: List[str] = []
     for tok in raw_tokens:
         tok = tok.strip("._")
-        if len(tok) < 2:
+        if len(tok) < 2 or tok in DOMAIN_STOPWORDS:
             continue
-        if tok in DOMAIN_STOPWORDS:
-            continue
-        # Light suffix normalization for better recall without heavy NLTK dependency
         if len(tok) > 5 and tok.endswith("ing"):
-            stem = tok[:-3]
-            tokens.append(stem)
+            tokens.append(tok[:-3])
         elif len(tok) > 4 and tok.endswith("ed"):
             tokens.append(tok[:-2])
         elif len(tok) > 4 and tok.endswith("s") and not tok.endswith(("ss", "mbps", "gbps", "los", "dns")):
@@ -79,14 +75,13 @@ def tokenize_for_bm25(text: str) -> List[str]:
 
 
 def _token_to_sparse_id(token: str) -> int:
-    # Deterministic positive 31-bit integer ID compatible with Pinecone sparse_values
     return zlib.crc32(token.encode("utf-8")) & 0x7FFFFFFF
 
 
 class BM25SparseEncoder:
     """
-    Lightweight, deterministic BM25-weighted sparse encoder compatible with
-    Pinecone `sparse_values: {"indices": [...], "values": [...]}`.
+    Deterministic BM25-weighted sparse encoder compatible with
+    Pinecone `sparseValues: {"indices": [...], "values": [...]}`.
     """
 
     def __init__(self, k1: float = 1.5, b: float = 0.75) -> None:
@@ -128,7 +123,6 @@ class BM25SparseEncoder:
             if score > 0:
                 idx = _token_to_sparse_id(term)
                 weights[idx] = weights.get(idx, 0.0) + float(score)
-        # Normalize sparse vector to [0, 1] magnitude for balanced hybrid dotproduct
         norm = math.sqrt(sum(v * v for v in weights.values())) or 1.0
         sorted_items = sorted(weights.items(), key=lambda x: x[0])
         return {
@@ -139,13 +133,12 @@ class BM25SparseEncoder:
     def encode_query(self, text: str) -> Dict[str, List]:
         toks = tokenize_for_bm25(_expand_query_for_bm25(text))
         if not toks:
-            return {"indices": [0], "values": [0.0]}
+            return {"indices": [], "values": []}
         tf = Counter(toks)
         weights: Dict[int, float] = {}
         for term, freq in tf.items():
             idf = self.idf.get(term)
             if idf is None:
-                # Keep unknown query tokens with small weight so exact-match misses don't match falsely
                 continue
             score = idf * (1.0 + math.log(freq))
             if score > 0:
@@ -172,37 +165,91 @@ class BM25SparseEncoder:
         return enc
 
 
+def _l2_normalize(arr: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(arr, axis=-1, keepdims=True)
+    norms = np.where(norms == 0, 1.0, norms)
+    return arr / norms
+
+
 class HybridEmbedder:
     """
-    Combines local CPU dense embeddings (`BAAI/bge-small-en-v1.5`, 384-d) with
-    deterministic BM25 sparse vectors for Pinecone hybrid dotproduct retrieval.
-    Includes a deterministic hashed TF-IDF dense fallback ONLY if the HF model
-    cannot be loaded in an offline cold environment.
+    Multilingual Hybrid Embedder (v2):
+      - Primary Dense: **Pinecone Inference `multilingual-e5-large`** (1024-d, 100+ languages
+        incl. Hindi Devanagari, Hinglish, Gujarati, Tamil, Telugu, English; 0 MB local download!)
+      - Fallback Dense: local cached `sentence-transformers/all-MiniLM-L6-v2` (384-d)
+      - Sparse Lexical: deterministic BM25 encoder for exact codes/numbers/acronyms
     """
 
-    def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5") -> None:
+    def __init__(
+        self,
+        model_name: str = "multilingual-e5-large",
+        embedding_provider: str = "pinecone_inference",
+        pinecone_api_key: str = "",
+        local_fallback_model: str = "sentence-transformers/all-MiniLM-L6-v2",
+    ) -> None:
         self.model_name = model_name
-        self.dimension = 384
+        self.embedding_provider = embedding_provider
+        self.pinecone_api_key = pinecone_api_key.strip()
+        self.local_fallback_model = local_fallback_model
+        self._use_pinecone_inf = (
+            embedding_provider == "pinecone_inference"
+            and bool(self.pinecone_api_key)
+            and not self.pinecone_api_key.startswith("your_")
+        )
+        self.dimension = 1024 if self._use_pinecone_inf else 384
         self._model = None
-        self._backend_name = "uninitialized"
+        self._backend_name = (
+            f"pinecone:{model_name}" if self._use_pinecone_inf else "uninitialized"
+        )
+        self._pc_client: Optional[httpx.Client] = None
+        if self._use_pinecone_inf:
+            self._pc_client = httpx.Client(
+                timeout=20.0,
+                headers={
+                    "Api-Key": self.pinecone_api_key,
+                    "Content-Type": "application/json",
+                    "X-Pinecone-API-Version": "2025-01",
+                },
+            )
         self.sparse = BM25SparseEncoder()
 
     @property
     def backend_name(self) -> str:
         return self._backend_name
 
-    def _load_dense_model(self) -> None:
+    def _pinecone_embed(self, texts: List[str], input_type: str) -> np.ndarray:
+        assert self._pc_client is not None
+        vectors: List[List[float]] = []
+        batch_size = 32
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i : i + batch_size]
+            payload = {
+                "model": self.model_name,
+                "parameters": {"input_type": input_type, "truncate": "END"},
+                "inputs": [{"text": t} for t in batch],
+            }
+            resp = self._pc_client.post("https://api.pinecone.io/embed", json=payload)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Pinecone /embed HTTP {resp.status_code}: {resp.text[:220]}")
+            for item in resp.json().get("data", []):
+                vectors.append(item["values"])
+        arr = np.asarray(vectors, dtype=np.float32)
+        self.dimension = int(arr.shape[1])
+        self._backend_name = f"pinecone:{self.model_name}"
+        return _l2_normalize(arr)
+
+    def _load_local_model(self) -> None:
         if self._model is not None or self._backend_name == "hashed_fallback":
             return
+        candidate = self.local_fallback_model if self._use_pinecone_inf else self.model_name
         try:
             from sentence_transformers import SentenceTransformer
 
-            logger.info("Loading dense embedding model: %s", self.model_name)
+            logger.info("Loading local dense embedding model: %s", candidate)
             try:
-                # Prefer local cache first so startup never stalls on HuggingFace network
-                self._model = SentenceTransformer(self.model_name, local_files_only=True)
+                self._model = SentenceTransformer(candidate, local_files_only=True)
             except Exception:
-                self._model = SentenceTransformer(self.model_name)
+                self._model = SentenceTransformer(candidate)
             dim = (
                 self._model.get_embedding_dimension()
                 if hasattr(self._model, "get_embedding_dimension")
@@ -210,12 +257,12 @@ class HybridEmbedder:
             )
             if dim:
                 self.dimension = int(dim)
-            self._backend_name = self.model_name
-            logger.info("Loaded embedding model %s (dim=%d)", self.model_name, self.dimension)
+            self._backend_name = candidate
+            logger.info("Loaded local embedding model %s (dim=%d)", candidate, self.dimension)
         except Exception as exc:
             logger.warning(
                 "Could not load SentenceTransformer %s (%s). Using deterministic hashed fallback.",
-                self.model_name,
+                candidate,
                 exc,
             )
             self._backend_name = "hashed_fallback"
@@ -230,13 +277,16 @@ class HybridEmbedder:
                 idx = h % self.dimension
                 sign = 1.0 if ((h >> 1) & 1) == 0 else -1.0
                 vecs[i, idx] += sign
-            norm = np.linalg.norm(vecs[i])
-            if norm > 0:
-                vecs[i] /= norm
-        return vecs
+        return _l2_normalize(vecs)
 
     def encode_documents(self, texts: List[str]) -> np.ndarray:
-        self._load_dense_model()
+        if self._use_pinecone_inf and self._pc_client is not None:
+            try:
+                return self._pinecone_embed(texts, input_type="passage")
+            except Exception as exc:
+                logger.warning("Pinecone Inference passage embed failed (%s); falling back locally.", exc)
+                self._use_pinecone_inf = False
+        self._load_local_model()
         if self._model is not None:
             arr = self._model.encode(
                 texts,
@@ -247,19 +297,33 @@ class HybridEmbedder:
             return np.asarray(arr, dtype=np.float32)
         return self._hashed_embed(texts)
 
-    def encode_query(self, query: str) -> Tuple[List[float], Dict[str, List]]:
-        self._load_dense_model()
+    def encode_queries_dense(self, queries: List[str]) -> np.ndarray:
+        """Batch-encode multiple sub-queries in a single API call for low latency."""
+        if not queries:
+            return np.zeros((0, self.dimension), dtype=np.float32)
+        if self._use_pinecone_inf and self._pc_client is not None:
+            try:
+                return self._pinecone_embed(queries, input_type="query")
+            except Exception as exc:
+                logger.warning("Pinecone Inference query embed failed (%s); falling back locally.", exc)
+                self._use_pinecone_inf = False
+        self._load_local_model()
         if self._model is not None:
-            prefixed = f"{BGE_QUERY_PREFIX}{query}" if "bge" in self.model_name.lower() else query
+            prefixed = [
+                f"{BGE_QUERY_PREFIX}{q}" if "bge" in self._backend_name.lower() else q
+                for q in queries
+            ]
             arr = self._model.encode(
-                [prefixed],
+                prefixed,
                 normalize_embeddings=True,
                 show_progress_bar=False,
                 convert_to_numpy=True,
             )
-            dense_vec = np.asarray(arr[0], dtype=np.float32).tolist()
-        else:
-            dense_vec = self._hashed_embed([query])[0].tolist()
+            return np.asarray(arr, dtype=np.float32)
+        return self._hashed_embed(queries)
+
+    def encode_query(self, query: str) -> Tuple[List[float], Dict[str, List]]:
+        dense_vec = self.encode_queries_dense([query])[0].tolist()
         sparse_vec = self.sparse.encode_query(query)
         return dense_vec, sparse_vec
 

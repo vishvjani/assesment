@@ -120,7 +120,7 @@ def _is_superseded_pair(
     newer: ArticleRecord,
     older: ArticleRecord,
     cosine_sim: float,
-    min_age_gap_days: int = 180,
+    min_age_gap_days: int = 300,
 ) -> Tuple[bool, str]:
     """Heuristic semantic + temporal supersession check without hardcoded IDs."""
     gap_days = (newer.last_updated_ts - older.last_updated_ts) / 86400.0

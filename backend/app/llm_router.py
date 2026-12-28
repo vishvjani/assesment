@@ -191,7 +191,7 @@ class DualLLMRouter:
         content = data.get("message", {}).get("content") or data.get("response") or ""
         return content, (time.perf_counter() - t0) * 1000.0
 
-    def _call_groq(self, messages: List[Dict[str, str]]) -> Tuple[str, float]:
+    def _call_groq(self, messages: List[Dict[str, str]], model_override: Optional[str] = None, max_tokens: int = 700) -> Tuple[str, float]:
         t0 = time.perf_counter()
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {
@@ -199,10 +199,10 @@ class DualLLMRouter:
             "Content-Type": "application/json",
         }
         payload = {
-            "model": self.settings.groq_model,
+            "model": model_override or self.settings.groq_model,
             "messages": messages,
             "temperature": 0.0,
-            "max_tokens": 700,
+            "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
         last_err = ""
@@ -285,6 +285,21 @@ class DualLLMRouter:
         raise RuntimeError(
             "All configured LLM providers failed: " + " | ".join(errors or ["no provider enabled"])
         )
+
+    def generate_transform_json(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+        """Run lightweight Query Rewrite & Decomposition on a fast separate TPM bucket."""
+        if self.groq_health.is_available():
+            raw, _ = self._call_groq(
+                messages,
+                model_override=self.settings.groq_transform_model,
+                max_tokens=450,
+            )
+            parsed = extract_json_object(raw)
+            if parsed:
+                return parsed
+            raise ValueError("Invalid JSON from transform model")
+        parsed, _, _, _ = self.generate_json(messages)
+        return parsed
 
     def health_summary(self) -> Dict[str, Any]:
         return {

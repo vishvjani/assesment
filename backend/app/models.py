@@ -13,6 +13,26 @@ AnswerStatus = Literal[
 ]
 
 
+class ConversationTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=1500)
+
+
+class QueryTransformInfo(BaseModel):
+    detected_language: str = "en"
+    response_language: str = "English"
+    rewritten_query: str = ""
+    sub_queries: List[str] = Field(default_factory=list)
+    is_compound: bool = False
+    is_followup: bool = False
+    used_llm_transform: bool = False
+    trigger_reasons: List[str] = Field(default_factory=list)
+    transform_latency_ms: float = 0.0
+    fusion_method: str = "RRF+MMR"
+    mmr_lambda: float = 0.72
+    rrf_k: int = 60
+
+
 class ArticleRecord(BaseModel):
     article_id: str
     title: str
@@ -38,6 +58,9 @@ class Citation(BaseModel):
     dense_score: float = 0.0
     sparse_score: float = 0.0
     rerank_score: float = 0.0
+    rrf_score: float = 0.0
+    mmr_score: float = 0.0
+    matched_sub_queries: List[str] = Field(default_factory=list)
     is_outdated: bool = False
     superseded_by: Optional[str] = None
     added_via_xref: bool = False
@@ -55,7 +78,11 @@ class GuardrailReport(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    question: str = Field(..., description="Customer message")
+    question: str = Field(..., description="Customer message in any supported language")
+    conversation_history: List[ConversationTurn] = Field(
+        default_factory=list,
+        description="Optional recent chat turns (last 4 used for follow-up rewriting)",
+    )
     include_outdated_audit: bool = Field(
         default=False,
         description="Optional audit mode to inspect outdated articles alongside active ones",
@@ -76,6 +103,7 @@ class ChatResponse(BaseModel):
     cache_hit: bool = False
     latency_ms: float = 0.0
     vector_backend: str = "unknown"
+    query_transform: Optional[QueryTransformInfo] = None
     guardrails: GuardrailReport = Field(default_factory=GuardrailReport)
 
 
